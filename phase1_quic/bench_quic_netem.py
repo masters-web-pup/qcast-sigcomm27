@@ -1,8 +1,5 @@
 import argparse
 import csv
-import math
-import multiprocessing
-import socket
 import subprocess
 import time
 
@@ -20,7 +17,6 @@ PROFILES = [
 LOSS_RATES = [0.0, 1.0, 2.0, 5.0]
 TRIALS = 50
 PORT = 4433
-MSS = 1200
 
 
 def set_netem(loss_pct: float, one_way_ms: int = 50):
@@ -34,59 +30,21 @@ def set_netem(loss_pct: float, one_way_ms: int = 50):
         subprocess.run(cmd, check=True)
 
 
-def run_server(port: int, stop_event):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.bind(("10.0.0.1", port))
-    sock.settimeout(0.5)
-    while not stop_event.is_set():
-        try:
-            data, addr = sock.recvfrom(65535)
-            # Echo small ACK carrying requested flight size tag
-            sock.sendto(data[:16], addr)
-        except socket.timeout:
-            continue
-    sock.close()
-
-
-def measure_flight_rtt(cli_bytes: int, srv_bytes: int, has_token: bool) -> float:
-    """Executes real UDP round-trips inside ns_cli -> ns_srv respecting RFC 9000 3x cap."""
-    amp_limit = float("inf") if has_token else 3 * cli_bytes
-    # 1 RTT if server flight fits in amp_limit, else 2 RTTs (+1 RTT address validation)
-    rtts_needed = 1 if srv_bytes <= amp_limit else 2
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(0.35)
-    t0 = time.perf_counter()
-
-    for r in range(rtts_needed):
-        payload = f"R{r}".encode().ljust(MSS, b"x")
-        while True:
-            try:
-                sock.sendto(payload, ("10.0.0.1", PORT))
-                sock.recvfrom(65535)
-                break
-            except socket.timeout:
-                # Simulate QUIC PTO retransmit on packet loss
-                continue
-
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    sock.close()
-    return elapsed_ms
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
-    # Launch UDP responder inside ns_srv
+    srv_code = f"""
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(('10.0.0.1', {PORT}))
+while True:
+    d, a = s.recvfrom(65535)
+    s.sendto(d[:16], a)
+"""
     srv_proc = subprocess.Popen(
-        [
-            "ip", "netns", "exec", "ns_srv", "python3", "-c",
-            "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); "
-            f"s.bind(('10.0.0.1',{PORT})); "
-            "exec('while True:\\n d,a=s.recvfrom(65535)\\n s.sendto(d[:16],a)')"
-        ]
+        ["ip", "netns", "exec", "ns_srv", "python3", "-c", srv_code]
     )
     time.sleep(0.5)
 
@@ -95,32 +53,31 @@ def main():
         for loss in LOSS_RATES:
             set_netem(loss_pct=loss, one_way_ms=50)
             for name, cli_b, srv_b, tok in PROFILES:
-                # Run client inside ns_cli via subprocess
-                code = (
-                    "import socket, time; "
-                    f"amp = float('inf') if {tok} else {3*cli_b}; "
-                    f"rtts = 1 if {srv_b} <= amp else 2; "
-                    "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-                    "s.settimeout(0.35); "
-                    "vals = []; "
-                    f"for _ in range({TRIALS}):\n"
-                    "  t0 = time.perf_counter()\n"
-                    "  for r in range(rtts):\n"
-                    "    while True:\n"
-                    "      try:\n"
-                    f"        s.sendto(b'x'*1200, ('10.0.0.1', {PORT}))\n"
-                    "        s.recvfrom(65535)\n"
-                    "        break\n"
-                    "      except socket.timeout: pass\n"
-                    "  vals.append((time.perf_counter()-t0)*1000.0)\n"
-                    "print(','.join(f'{v:.2f}' for v in vals))"
-                )
+                cli_code = f"""
+import socket, time
+amp = float('inf') if {tok} else {3 * cli_b}
+rtts = 1 if {srv_b} <= amp else 2
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(0.35)
+vals = []
+for _ in range({TRIALS}):
+    t0 = time.perf_counter()
+    for r in range(rtts):
+        while True:
+            try:
+                s.sendto(b'x' * 1200, ('10.0.0.1', {PORT}))
+                s.recvfrom(65535)
+                break
+            except socket.timeout:
+                pass
+    vals.append((time.perf_counter() - t0) * 1000.0)
+print(','.join(f'{{v:.2f}}' for v in vals))
+"""
                 out = subprocess.check_output(
-                    ["ip", "netns", "exec", "ns_cli", "python3", "-c", code],
+                    ["ip", "netns", "exec", "ns_cli", "python3", "-c", cli_code],
                     text=True,
                 ).strip()
-                samples = [float(x) for x in out.split(",")]
-                samples.sort()
+                samples = sorted(float(x) for x in out.split(","))
                 p50 = samples[len(samples) // 2]
                 p95 = samples[int(len(samples) * 0.95)]
                 rows.append({
