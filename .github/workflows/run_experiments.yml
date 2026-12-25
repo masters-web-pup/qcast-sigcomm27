@@ -1,4 +1,4 @@
-name: Q-Cast Experiments (Phases 1 & 5)
+name: Q-Cast Full Experiments (Phases 1, 3, 4 & 5)
 
 on:
   workflow_dispatch:
@@ -10,94 +10,84 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Go 1.24
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.24'
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install system & Python dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y iproute2 tcpdump
-          pip install numpy pandas matplotlib
-
-      - name: Log runner hardware (for paper reproducibility)
-        run: |
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.24' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          sudo apt-get update && sudo apt-get install -y iproute2 tcpdump
           mkdir -p results
           lscpu > results/runner_lscpu.txt
-
-      - name: Run Phase 1a (tc netem QUIC anti-amplification flight sweep)
-        run: |
           chmod +x phase1_quic/setup_netns.sh
           sudo phase1_quic/setup_netns.sh init
           sudo python3 phase1_quic/bench_quic_netem.py --out results/phase1_quic_netem.csv
           sudo phase1_quic/setup_netns.sh clean
-
-      - name: Run Phase 1b (Go Reed-Solomon & Keccak-256 benchmarks)
-        working-directory: phase1_quic
+      - working-directory: phase1_quic
         run: |
           go mod tidy
           go test -bench=. -benchmem -count=10 | tee ../results/phase1_rs_keccak.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: phase1-results, path: results/ }
 
-      - name: Upload Phase 1 artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: phase1-results
-          path: results/
+  phase3_wan_1000:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          pip install numpy
+          mkdir -p results
+          python3 phase3_wan/sim_wan_1000.py \
+            --out-latency results/phase3_wan_latency.csv \
+            --out-egress results/phase3_egress_cdf.csv \
+            --nodes 1000 --seeds 10
+      - uses: actions/upload-artifact@v4
+        with: { name: phase3-results, path: results/ }
+
+  phase4_ablation_dos:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
+          pip install numpy
+          mkdir -p results
+          python3 phase4_dos/sim_ablation_dos.py \
+            --out-ablation results/phase4_ablation.csv \
+            --out-dos results/phase4_dos_stress.csv \
+            --seeds 10
+      - uses: actions/upload-artifact@v4
+        with: { name: phase4-results, path: results/ }
 
   phase5_btc_4mwu:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        run: pip install numpy pandas
-
-      - name: Run Phase 5 (Bitcoin 4 MWU Compact Block sweep)
-        run: |
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: |
           mkdir -p results
           python3 phase5_btc/btc_sweep.py --out results/phase5_btc_4mwu.csv
-
-      - name: Upload Phase 5 artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: phase5-results
-          path: results/
+      - uses: actions/upload-artifact@v4
+        with: { name: phase5-results, path: results/ }
 
   generate_plots:
-    needs: [phase1_netem_and_crypto, phase5_btc_4mwu]
+    needs: [phase1_netem_and_crypto, phase3_wan_1000, phase4_ablation_dos, phase5_btc_4mwu]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-
-      - name: Download all experiment artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts/
-
-      - name: Consolidate results and generate figures
-        run: |
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts/ }
+      - run: |
           pip install pandas matplotlib numpy
           mkdir -p results plots/out
-          cp -r artifacts/phase1-results/* results/ || true
-          cp -r artifacts/phase5-results/* results/ || true
+          cp -r artifacts/*/* results/ || true
           python3 plots/make_figs.py --results-dir results --out-dir plots/out
-
-      - name: Upload final results and PDF plots
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: qcast-final-outputs
+          name: qcast-all-outputs
           path: |
             results/
             plots/out/
